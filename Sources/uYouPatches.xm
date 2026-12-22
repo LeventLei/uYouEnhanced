@@ -1218,12 +1218,49 @@ static float uYouSavedPlaybackRate = 0.0f;
 - (float)rate;
 @end
 
+static NSString *const kUYTSpeedDidChangeNotification = @"UYTSpeedDidChangeNotification";
+
+// Canonical speed steps (same table YouSpeed's "More playback rates" uses).
+static const float kUYTSpeedSteps[] = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.5f, 4.0f, 4.5f, 5.0f};
+#define UYT_SPEED_STEP_COUNT ((int)(sizeof(kUYTSpeedSteps) / sizeof(kUYTSpeedSteps[0])))
+static const float kUYTMinRate = 0.25f;
+static const float kUYTMaxRate = 5.0f;
+
+// Set while one of uYou's own speed buttons (-, reset, +) is handled, so a
+// pick of 1x there counts as the user's choice like in the native menu (#956).
+static BOOL gUYTSpeedButtonPressed = NO;
+// Set while a rate is applied on purpose (buttons, native sheet, YouSpeed), so
+// the "keep saved speed" guards never fight an explicit choice (incl. 1x).
+static BOOL gUYTSpeedApplying = NO;
+
+// Multi-speed (0.25x-5.0x) is on by default and carried entirely by this
+// file's own hooks (no dependency on YouSpeed). Only an explicit YSMS=NO
+// switches it off. YSMS is deliberately NOT registered as a default: that would
+// make YouSpeed install its own non-%orig MLHAMQueuePlayer -setRate:.
+static BOOL UYTMultiSpeedEnabled(void) {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:@"YSMS"];
+    if (value && [value respondsToSelector:@selector(boolValue)]) return [value boolValue];
+    return YES;
+}
+
+static float UYTMaxAllowedRate(void) {
+    return UYTMultiSpeedEnabled() ? kUYTMaxRate : 2.0f;
+}
+
 static void UYTSavePlaybackRate(float rate, BOOL allowNormalRate) {
     if (rate <= 0.0f) return;
     if (!allowNormalRate && rate == 1.0f) return;
     uYouSavedPlaybackRate = rate;
     [[NSUserDefaults standardUserDefaults] setFloat:rate forKey:@"uYouSavedPlaybackRate"];
     [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+// Only updates button label text; observers must never call setPlaybackRate:.
+static void UYTPostSpeedChanged(float rate) {
+    if (rate <= 0.0f) return;
+    [[NSNotificationCenter defaultCenter] postNotificationName:kUYTSpeedDidChangeNotification
+                                                        object:nil
+                                                      userInfo:@{@"rate": @(rate)}];
 }
 
 static float UYTRateFromModel(id<UYTPlaybackRateModelLike> model) {
@@ -1254,10 +1291,6 @@ static float UYTHAMPlayerInternalRate(id player) {
     return 0.0f;
 }
 
-// Set while one of uYou's own speed buttons (-, reset, +) is handled, so a
-// pick of 1x there counts as the user's choice like in the native menu (#956).
-static BOOL gUYTSpeedButtonPressed = NO;
-
 static BOOL UYTIsMainVideoPlayer(id playerVC) {
     if (!playerVC) return NO;
     @try {
@@ -1272,39 +1305,487 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
     return YES;
 }
 
-%group gYouSpeedFixes
+// --- Speed helpers -----------------------------------------------------------
 
-// --- Prevent Speed Reset During Video Transitions (#681) ---
+// Object-returning getter or object ivar, never throws. Also tries "_key".
+static id UYTSafeObjectExact(id obj, NSString *key) {
+    if (!obj || !key.length) return nil;
+    @try {
+        SEL sel = NSSelectorFromString(key);
+        if ([obj respondsToSelector:sel]) {
+            NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+            if (sig && sig.numberOfArguments == 2 && sig.methodReturnType[0] == '@') {
+                return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+            }
+            return nil;
+        }
+        Ivar iv = class_getInstanceVariable([obj class], key.UTF8String);
+        if (iv) {
+            const char *enc = ivar_getTypeEncoding(iv);
+            if (enc && enc[0] == '@') return object_getIvar(obj, iv);
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+static id UYTSafeObject(id obj, NSString *key) {
+    id value = UYTSafeObjectExact(obj, key);
+    if (value) return value;
+    if (key.length && ![key hasPrefix:@"_"]) return UYTSafeObjectExact(obj, [@"_" stringByAppendingString:key]);
+    return nil;
+}
+
+// Calls a float/double-returning getter (optionally with one object arg).
+static float UYTCallRateGetter(id obj, SEL sel, id arg, BOOL hasArg) {
+    if (!obj || ![obj respondsToSelector:sel]) return 0.0f;
+    @try {
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != (hasArg ? 3 : 2)) return 0.0f;
+        char type = sig.methodReturnType[0];
+        if (type == 'f') {
+            return hasArg ? ((float (*)(id, SEL, id))objc_msgSend)(obj, sel, arg)
+                          : ((float (*)(id, SEL))objc_msgSend)(obj, sel);
+        }
+        if (type == 'd') {
+            return (float)(hasArg ? ((double (*)(id, SEL, id))objc_msgSend)(obj, sel, arg)
+                                  : ((double (*)(id, SEL))objc_msgSend)(obj, sel));
+        }
+    } @catch (NSException *e) {}
+    return 0.0f;
+}
+
+static NSString *UYTFormatPlaybackRate(float rate) {
+    // stringWithFormat: uses the C locale (always '.'), no locale handling needed.
+    NSString *text = [NSString stringWithFormat:@"%.2f", rate];
+    if ([text containsString:@"."]) {
+        while ([text hasSuffix:@"0"]) text = [text substringToIndex:text.length - 1];
+        if ([text hasSuffix:@"."]) text = [text substringToIndex:text.length - 1];
+    }
+    return [text stringByAppendingString:@"x"];
+}
+
+// Next (direction > 0) or previous (direction < 0) step, clamped to the range.
+static float UYTNextSpeedStep(float current, int direction) {
+    const float eps = 0.01f;
+    float maxRate = UYTMaxAllowedRate();
+    float result = current;
+    if (direction > 0) {
+        result = maxRate;
+        for (int i = 0; i < UYT_SPEED_STEP_COUNT; i++) {
+            if (kUYTSpeedSteps[i] > current + eps) { result = kUYTSpeedSteps[i]; break; }
+        }
+    } else if (direction < 0) {
+        result = kUYTMinRate;
+        for (int i = UYT_SPEED_STEP_COUNT - 1; i >= 0; i--) {
+            if (kUYTSpeedSteps[i] < current - eps) { result = kUYTSpeedSteps[i]; break; }
+        }
+    }
+    return MIN(MAX(result, kUYTMinRate), maxRate);
+}
+
+static NSArray<NSString *> *UYTDelegateKeys(void) {
+    return @[@"eventsDelegate", @"_eventsDelegate", @"delegate", @"_delegate"];
+}
+
+static BOOL UYTIsOverlayManager(id obj) {
+    if (!obj) return NO;
+    Class managerClass = %c(YTPlayerOverlayManager);
+    if (managerClass && [obj isKindOfClass:managerClass]) return YES;
+    Class playerVCClass = %c(YTPlayerViewController);
+    if (playerVCClass && [obj isKindOfClass:playerVCClass]) return NO;
+    return [obj respondsToSelector:@selector(varispeedSwitchController:didSelectRate:)];
+}
+
+// overlay (YTMainAppControlsOverlayView) -> _eventsDelegate = overlay VC.
+static id UYTDirectOverlayVC(id overlay) {
+    Class overlayVCClass = %c(YTMainAppVideoPlayerOverlayViewController);
+    if (!overlay || !overlayVCClass) return nil;
+    if ([overlay isKindOfClass:overlayVCClass]) return overlay;
+    for (NSString *key in UYTDelegateKeys()) {
+        id candidate = UYTSafeObject(overlay, key);
+        if (candidate && [candidate isKindOfClass:overlayVCClass]) return candidate;
+    }
+    return nil;
+}
+
+static id UYTResolvePlayerVC(id overlay) {
+    Class playerVCClass = %c(YTPlayerViewController);
+    if (!overlay || !playerVCClass) return nil;
+    if ([overlay isKindOfClass:playerVCClass]) return overlay;
+    // Main chain: eventsDelegate/_eventsDelegate/_delegate -> overlay VC -> delegate.
+    id overlayVC = UYTDirectOverlayVC(overlay);
+    if (overlayVC) {
+        NSMutableArray<NSString *> *keys = [UYTDelegateKeys() mutableCopy];
+        [keys addObject:@"playerViewController"];
+        for (NSString *key in keys) {
+            id candidate = UYTSafeObject(overlayVC, key);
+            if (!candidate) continue;
+            if ([candidate isKindOfClass:playerVCClass]) return candidate;
+            id nested = UYTSafeObject(candidate, @"playerViewController");
+            if (nested && [nested isKindOfClass:playerVCClass]) return nested;
+        }
+    }
+    // Compatibility probes.
+    NSMutableArray<NSString *> *probe = [@[@"playerViewController", @"firstAvailableUIViewController"] mutableCopy];
+    [probe addObjectsFromArray:UYTDelegateKeys()];
+    for (NSString *key in probe) {
+        id candidate = UYTSafeObject(overlay, key);
+        if (!candidate) continue;
+        if ([candidate isKindOfClass:playerVCClass]) return candidate;
+        id nested = UYTSafeObject(candidate, @"playerViewController");
+        if (nested && [nested isKindOfClass:playerVCClass]) return nested;
+    }
+    return nil;
+}
+
+static id UYTResolveOverlayVC(id overlay) {
+    Class overlayVCClass = %c(YTMainAppVideoPlayerOverlayViewController);
+    if (!overlay || !overlayVCClass) return nil;
+    id direct = UYTDirectOverlayVC(overlay);
+    if (direct) return direct;
+    id playerVC = UYTResolvePlayerVC(overlay);
+    id vc = UYTSafeObject(playerVC, @"contentVideoPlayerOverlay");
+    if (vc && [vc isKindOfClass:overlayVCClass]) return vc;
+    return nil;
+}
+
+static id UYTResolveOverlayManager(id overlay) {
+    if (!overlay) return nil;
+    if (UYTIsOverlayManager(overlay)) return overlay;
+    id overlayVC = UYTDirectOverlayVC(overlay);
+    if (overlayVC) {
+        for (NSString *key in UYTDelegateKeys()) {
+            id candidate = UYTSafeObject(overlayVC, key);
+            if (UYTIsOverlayManager(candidate)) return candidate;
+        }
+        id manager = UYTSafeObject(overlayVC, @"overlayManager");
+        if (UYTIsOverlayManager(manager)) return manager;
+    }
+    id manager = UYTSafeObject(overlay, @"overlayManager");
+    if (UYTIsOverlayManager(manager)) return manager;
+    for (NSString *key in UYTDelegateKeys()) {
+        id candidate = UYTSafeObject(overlay, key);
+        if (UYTIsOverlayManager(candidate)) return candidate;
+    }
+    manager = UYTSafeObject(UYTResolvePlayerVC(overlay), @"overlayManager");
+    if (UYTIsOverlayManager(manager)) return manager;
+    return nil;
+}
+
+// Real active rate from authoritative sources only; 0 when none answers
+// (never the saved rate, so +/- never step from a stale base).
+static float UYTCurrentActiveRate(id overlay) {
+    SEL forController = NSSelectorFromString(@"currentPlaybackRateForVarispeedSwitchController:");
+    SEL plain = @selector(currentPlaybackRate);
+    id manager = UYTResolveOverlayManager(overlay);
+    id playerVC = UYTResolvePlayerVC(overlay);
+    id overlayVC = UYTResolveOverlayVC(overlay);
+    id controller = UYTSafeObject(manager, @"varispeedController") ?: UYTSafeObject(playerVC, @"varispeedController");
+    float rate = UYTCallRateGetter(manager, forController, controller, YES);
+    if (rate <= 0.0f) rate = UYTCallRateGetter(playerVC, forController, controller, YES);
+    if (rate <= 0.0f) rate = UYTCallRateGetter(overlayVC, plain, nil, NO);
+    if (rate <= 0.0f) rate = UYTCallRateGetter(playerVC, plain, nil, NO);
+    if (rate <= 0.0f) rate = UYTCallRateGetter(overlay, plain, nil, NO);
+    return rate > 0.0f ? rate : 0.0f;
+}
+
+static void UYTUpdateResetSpeedButtonTitle(id overlay, float rate) {
+    if (!overlay || rate <= 0.0f) return;
+    __weak id weakOverlay = overlay;
+    void (^update)(void) = ^{
+        id strongOverlay = weakOverlay;
+        if (!strongOverlay) return;
+        id buttonView = UYTSafeObject(strongOverlay, @"resetPlaybackRateButtonView");
+        id button = UYTSafeObject(buttonView, @"button");
+        if ([button isKindOfClass:[UIButton class]]) {
+            [(UIButton *)button setTitle:UYTFormatPlaybackRate(rate) forState:UIControlStateNormal];
+        }
+    };
+    if ([NSThread isMainThread]) update(); else dispatch_async(dispatch_get_main_queue(), update);
+}
+
+// Applies a rate the way the native speed sheet would. Returns YES only when a
+// real target was reached and its authoritative getter does not contradict the
+// request; label/notification are updated only then.
+static BOOL UYTApplyPlaybackRate(id overlay, float rate) {
+    if (rate <= 0.0f) return NO;
+    rate = MIN(MAX(rate, kUYTMinRate), UYTMaxAllowedRate());
+    BOOL previous = gUYTSpeedApplying;
+    BOOL success = NO;
+    gUYTSpeedApplying = YES;
+    @try {
+        id manager = UYTResolveOverlayManager(overlay);
+        id playerVC = UYTResolvePlayerVC(overlay);
+        id overlayVC = UYTResolveOverlayVC(overlay);
+        id controller = UYTSafeObject(manager, @"varispeedController") ?: UYTSafeObject(playerVC, @"varispeedController");
+        SEL didSelect = @selector(varispeedSwitchController:didSelectRate:);
+        SEL setRate = @selector(setPlaybackRate:);
+        BOOL dispatched = NO;
+        BOOL usedPlayerSetter = NO;
+        if (manager && [manager respondsToSelector:didSelect]) {
+            ((void (*)(id, SEL, id, float))objc_msgSend)(manager, didSelect, controller, rate);
+            dispatched = YES;
+        } else if (playerVC && [playerVC respondsToSelector:didSelect]) {
+            ((void (*)(id, SEL, id, float))objc_msgSend)(playerVC, didSelect, controller, rate);
+            dispatched = YES;
+        } else if (overlayVC && [overlayVC respondsToSelector:setRate]) {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(overlayVC, setRate, (CGFloat)rate);
+            dispatched = YES;
+        } else if (playerVC && [playerVC respondsToSelector:setRate]) {
+            ((void (*)(id, SEL, float))objc_msgSend)(playerVC, setRate, rate);
+            dispatched = YES;
+            usedPlayerSetter = YES;
+        }
+        if (dispatched) {
+            SEL forController = NSSelectorFromString(@"currentPlaybackRateForVarispeedSwitchController:");
+            SEL plain = @selector(currentPlaybackRate);
+            float (^readApplied)(void) = ^float{
+                float r = UYTCallRateGetter(manager, forController, controller, YES);
+                if (r <= 0.0f) r = UYTCallRateGetter(playerVC, forController, controller, YES);
+                if (r <= 0.0f) r = UYTCallRateGetter(overlayVC, plain, nil, NO);
+                if (r <= 0.0f) r = UYTCallRateGetter(playerVC, plain, nil, NO);
+                return r;
+            };
+            float appliedRate = readApplied();
+            if (!usedPlayerSetter && appliedRate > 0.0f && fabsf(appliedRate - rate) > 0.01f &&
+                [playerVC respondsToSelector:setRate]) {
+                ((void (*)(id, SEL, float))objc_msgSend)(playerVC, setRate, rate);
+                appliedRate = readApplied();
+            }
+            success = (appliedRate > 0.0f && fabsf(appliedRate - rate) <= 0.01f);
+        }
+        if (success) UYTSavePlaybackRate(rate, YES);
+    } @catch (NSException *e) {
+        success = NO;
+        UYTPatchWarn(@"[uYouPatches] Failed to apply playback rate: %@", e);
+    } @finally {
+        gUYTSpeedApplying = previous;
+    }
+    if (!success) return NO;
+    UYTUpdateResetSpeedButtonTitle(overlay, rate);
+    UYTPostSpeedChanged(rate);
+    return YES;
+}
+
+// direction: -1 = slower, 0 = back to 1x, +1 = faster.
+// Returns NO when nothing real could be done so the caller falls back to %orig.
+static BOOL UYTHandleSpeedButton(id overlay, int direction) {
+    @try {
+        float target = 1.0f;
+        if (direction != 0) {
+            float current = UYTCurrentActiveRate(overlay);
+            if (current <= 0.0f) return NO;
+            target = UYTNextSpeedStep(current, direction);
+        }
+        if (!UYTApplyPlaybackRate(overlay, target)) return NO;
+        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [haptic prepare];
+        [haptic impactOccurred];
+        return YES;
+    } @catch (NSException *e) {
+        UYTPatchWarn(@"[uYouPatches] Speed button failed: %@", e);
+    }
+    return NO;
+}
+
+// --- Multi-speed (0.25x - 5.0x) ----------------------------------------------
+
+static void UYTInstallSpeedOptions(id controller) {
+    if (!controller || !UYTMultiSpeedEnabled()) return;
+    Class optionClass = objc_getClass("YTVarispeedSwitchControllerOption");
+    if (!optionClass || ![optionClass instancesRespondToSelector:@selector(initWithTitle:rate:)]) return;
+    @try {
+        id current = [controller valueForKey:@"_options"];
+        float maxRate = 0.0f;
+        if ([current isKindOfClass:[NSArray class]]) {
+            for (id option in (NSArray *)current) {
+                @try { maxRate = MAX(maxRate, [[option valueForKey:@"rate"] floatValue]); } @catch (NSException *e) {}
+            }
+        }
+        if (maxRate >= 4.99f) return;
+        NSMutableArray *options = [NSMutableArray arrayWithCapacity:UYT_SPEED_STEP_COUNT];
+        for (int i = 0; i < UYT_SPEED_STEP_COUNT; i++) {
+            NSString *title = [NSString stringWithFormat:@"%.2fx", kUYTSpeedSteps[i]];
+            id option = ((id (*)(id, SEL, id, float))objc_msgSend)([optionClass alloc], @selector(initWithTitle:rate:), title, kUYTSpeedSteps[i]);
+            if (option) [options addObject:option];
+        }
+        [controller setValue:[options copy] forKey:@"_options"];
+    } @catch (NSException *e) {
+        UYTPatchWarn(@"[uYouPatches] Failed to install speed options: %@", e);
+    }
+}
+
+static float UYTMaxRateIMP(id self, SEL _cmd) { return kUYTMaxRate; }
+static int UYTGranularMaxRateIMP(id self, SEL _cmd) { return (int)(kUYTMaxRate * 100.0f); }
+
+static NSString *UYTStrippedTypes(const char *types) {
+    NSMutableString *out = [NSMutableString string];
+    for (const char *c = types; c && *c; c++) {
+        if (*c >= '0' && *c <= '9') continue;
+        [out appendFormat:@"%c", *c];
+    }
+    return out;
+}
+
+// Adds the method when the class lacks it (a plain %hook would be a no-op),
+// replaces it in place only when the class itself implements it with the same
+// type encoding. Never mutates a superclass implementation.
+static void UYTSetMethodIMP(const char *className, SEL sel, IMP imp, const char *types, BOOL addIfMissing) {
+    Class cls = objc_getClass(className);
+    if (!cls) return;
+    Method own = NULL;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) { own = methods[i]; break; }
+    }
+    if (own) {
+        const char *enc = method_getTypeEncoding(own);
+        BOOL matches = enc && [UYTStrippedTypes(enc) isEqualToString:UYTStrippedTypes(types)];
+        if (matches) method_setImplementation(own, imp);
+        free(methods);
+        return;
+    }
+    free(methods);
+    Method inherited = class_getInstanceMethod(cls, sel);
+    if (!addIfMissing) return;
+    if (inherited) {
+        const char *enc = method_getTypeEncoding(inherited);
+        if (!enc || ![UYTStrippedTypes(enc) isEqualToString:UYTStrippedTypes(types)]) return;
+    }
+    // Added on this class only (GPBMessage subclasses resolve nothing later).
+    class_addMethod(cls, sel, imp, types);
+}
+
+static void UYTInstallMaxRateOverrides(void) {
+    UYTSetMethodIMP("YTIPlayerHotConfig", @selector(maximumPlaybackRate), (IMP)UYTMaxRateIMP, "f@:", YES);
+    UYTSetMethodIMP("YTIGranularVariableSpeedConfig", @selector(maximumPlaybackRate), (IMP)UYTGranularMaxRateIMP, "i@:", YES);
+    UYTSetMethodIMP("MLAVPlayer", @selector(maximumSupportedPlaybackRate), (IMP)UYTMaxRateIMP, "f@:", NO);
+}
+
+%group gUYTVarispeedOptions
+%hook YTVarispeedSwitchController
+- (id)init {
+    self = %orig;
+    UYTInstallSpeedOptions(self);
+    return self;
+}
+%end
+%end // gUYTVarispeedOptions
+
+%group gUYTVarispeedOptionsImpl
+%hook YTVarispeedSwitchControllerImpl
+- (id)init {
+    self = %orig;
+    UYTInstallSpeedOptions(self);
+    return self;
+}
+%end
+%end // gUYTVarispeedOptionsImpl
+
+static BOOL UYTCallBoolGetter(id obj, SEL sel, BOOL *out) {
+    if (!obj || ![obj respondsToSelector:sel]) return NO;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+    if (!sig || sig.numberOfArguments != 2) return NO;
+    char t = sig.methodReturnType[0];
+    if (t != 'B' && t != 'c') return NO;
+    *out = ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+    return YES;
+}
+
+// Writes _rate and calls -internalSetRate. With onlyIfDiffers, only when the
+// stored rate is off the target. Returns YES when it could do the write.
+static BOOL UYTForceQueueRate(id player, float rate, BOOL onlyIfDiffers) {
+    Ivar rateIvar = class_getInstanceVariable([player class], "_rate");
+    const char *enc = rateIvar ? ivar_getTypeEncoding(rateIvar) : NULL;
+    SEL internalSet = NSSelectorFromString(@"internalSetRate");
+    if (!rateIvar || !enc || enc[0] != 'f' || ![player respondsToSelector:internalSet]) return NO;
+    float *rateSlot = (float *)((char *)(__bridge void *)player + ivar_getOffset(rateIvar));
+    if (onlyIfDiffers && fabsf(*rateSlot - rate) <= 0.01f) return YES;
+    *rateSlot = rate;
+    ((void (*)(id, SEL))objc_msgSend)(player, internalSet);
+    return YES;
+}
+
+// Rates above 2x (and a nil playerItem.config) must not be dropped here.
+// Installed from a main-queue block so it ends up outermost, above YouSpeed.
+%group gUYTQueuePlayerRate
+%hook MLHAMQueuePlayer
+- (void)setRate:(float)newRate {
+    if (newRate <= 0.0f) {
+        %orig(newRate);
+        return;
+    }
+    float clamped = MIN(MAX(newRate, kUYTMinRate), UYTMaxAllowedRate());
+    id config = nil;
+    BOOL pegged = NO;
+    BOOL peggedKnown = NO;
+    @try {
+        id item = UYTSafeObject(self, @"currentPlayerItem");
+        if (!item) item = UYTSafeObject(UYTSafeObject(self, @"_currentSegment"), @"playerItem");
+        config = UYTSafeObject(item, @"config");
+        BOOL allowed = YES;
+        if (config && UYTCallBoolGetter(config, NSSelectorFromString(@"varispeedAllowed"), &allowed) && !allowed) {
+            return; // video forbids varispeed
+        }
+        BOOL flag = NO;
+        if (item && (UYTCallBoolGetter(item, NSSelectorFromString(@"peggedToLive"), &flag) ||
+                     UYTCallBoolGetter(item, NSSelectorFromString(@"isPeggedToLive"), &flag))) {
+            pegged = flag;
+            peggedKnown = YES;
+        }
+        if (pegged && clamped > 1.0f) clamped = 1.0f;
+    } @catch (NSException *e) {
+        UYTPatchWarn(@"[uYouPatches] MLHAMQueuePlayer setRate probe failed: %@", e);
+    }
+    if (config) {
+        %orig(clamped);
+        // Only restore when an inner layer truncated a legitimate VOD speed
+        // (e.g. >2x clamped to 2x). Never undo an original live/policy 1.0x clamp.
+        if (peggedKnown && !pegged && clamped > 2.0f) {
+            @try {
+                Ivar rateIvar = class_getInstanceVariable([self class], "_rate");
+                const char *enc = rateIvar ? ivar_getTypeEncoding(rateIvar) : NULL;
+                if (rateIvar && enc && enc[0] == 'f') {
+                    float afterRate = *(const float *)((const char *)(__bridge const void *)self + ivar_getOffset(rateIvar));
+                    if (afterRate > 1.01f && afterRate < clamped - 0.01f) {
+                        UYTForceQueueRate(self, clamped, YES);
+                    }
+                }
+            } @catch (NSException *e) {}
+        }
+        return;
+    }
+    BOOL forced = NO;
+    @try { forced = UYTForceQueueRate(self, clamped, NO); } @catch (NSException *e) {}
+    if (!forced) %orig(clamped);
+}
+%end
+%end // gUYTQueuePlayerRate
+
+// --- Keep the saved speed across videos, never fight explicit choices --------
+
+// Prevent Speed Reset During Video Transitions (#681)
+%group gYouSpeedOverlayVC
 %hook YTMainAppVideoPlayerOverlayViewController
 - (void)setPlaybackRate:(CGFloat)rate {
     %orig(rate);
-
-    // Save the rate if user explicitly set it (not a system reset to 1.0)
-    UYTSavePlaybackRate((float)rate, NO);
-}
-
-- (CGFloat)currentPlaybackRate {
-    CGFloat rate = %orig;
-
-    // Rate 1.0 with a saved non-1.0 rate means the system reset it; re-apply.
-    if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @try {
-                [self setPlaybackRate:uYouSavedPlaybackRate];
-            } @catch (NSException *e) {
-                UYTPatchWarn(@"[uYouPatches] Failed to restore playback rate: %@", e);
-            }
-        });
+    // Explicit picks (incl. 1x) are saved; system resets to 1.0 are not.
+    UYTSavePlaybackRate((float)rate, gUYTSpeedButtonPressed || gUYTSpeedApplying);
+    BOOL explicitChange = gUYTSpeedButtonPressed || gUYTSpeedApplying;
+    if (rate > 0.0 && (explicitChange || rate != 1.0 || uYouSavedPlaybackRate <= 0.0f || uYouSavedPlaybackRate == 1.0f)) {
+        UYTPostSpeedChanged((float)rate);
     }
-
-    return rate;
 }
 %end
+%end // gYouSpeedOverlayVC
 
-// --- Enforce Speed on Player VC Level (#681, #795) ---
+// Enforce Speed on Player VC Level (#681, #795)
+%group gYouSpeedPlayerVC
 %hook YTPlayerViewController
 - (void)setPlaybackRate:(float)rate {
-    if (gUYTSpeedButtonPressed) {
+    BOOL explicitChange = gUYTSpeedButtonPressed || gUYTSpeedApplying;
+    if (explicitChange) {
         UYTSavePlaybackRate(rate, YES);
     } else if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f && UYTIsMainVideoPlayer(self)) {
         // uYou resets every new video to 1x. Keep the saved speed, then set it
@@ -1312,11 +1793,15 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
         float savedRate = uYouSavedPlaybackRate;
         rate = savedRate;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (gUYTSpeedApplying || gUYTSpeedButtonPressed) return;
+            if (uYouSavedPlaybackRate != savedRate || uYouSavedPlaybackRate == 1.0f) return;
             [self setPlaybackRate:savedRate];
         });
+    } else {
+        UYTSavePlaybackRate(rate, NO);
     }
     %orig(rate);
-    UYTSavePlaybackRate(rate, NO);
+    if (rate > 0.0f) UYTPostSpeedChanged(rate);
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -1339,11 +1824,14 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
     }
 }
 %end
+%end // gYouSpeedPlayerVC
 
-// --- Hook the HAM Player to maintain rate (#681, #917) ---
+// Hook the HAM Player to maintain rate (#681, #917)
+%group gYouSpeedHAM
 %hook HAMPlayerInternal
 - (void)setRate:(float)rate {
-    if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f) {
+    BOOL explicitChange = gUYTSpeedButtonPressed || gUYTSpeedApplying;
+    if (!explicitChange && rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f) {
         // Only block the reset if the player is actively playing (not pausing/resuming)
         float currentRate = UYTHAMPlayerInternalRate(self);
         if (currentRate > 0.0f && currentRate != 1.0f) {
@@ -1354,28 +1842,89 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
     %orig(rate);
 }
 %end
+%end // gYouSpeedHAM
 
-%end // gYouSpeedFixes
-
-%group gUYouSpeedButtons
+// uYou's overlay speed buttons. One group per selector so a selector missing
+// on some YouTube build only disables itself (a hook without %orig-able
+// original would crash). A failed resolve falls back to uYou's own %orig.
+%group gUYTButtonDecrease
 %hook YTMainAppControlsOverlayView
 - (void)didPressDecreasePlaybackRate {
+    BOOL previous = gUYTSpeedButtonPressed;
     gUYTSpeedButtonPressed = YES;
-    %orig;
-    gUYTSpeedButtonPressed = NO;
-}
-- (void)didPressResetPlaybackRate {
-    gUYTSpeedButtonPressed = YES;
-    %orig;
-    gUYTSpeedButtonPressed = NO;
-}
-- (void)didPressIncreasePlaybackRate {
-    gUYTSpeedButtonPressed = YES;
-    %orig;
-    gUYTSpeedButtonPressed = NO;
+    @try {
+        if (!UYTHandleSpeedButton(self, -1)) %orig;
+    } @finally {
+        gUYTSpeedButtonPressed = previous;
+    }
 }
 %end
-%end // gUYouSpeedButtons
+%end // gUYTButtonDecrease
+
+%group gUYTButtonReset
+%hook YTMainAppControlsOverlayView
+- (void)didPressResetPlaybackRate {
+    BOOL previous = gUYTSpeedButtonPressed;
+    gUYTSpeedButtonPressed = YES;
+    @try {
+        if (!UYTHandleSpeedButton(self, 0)) %orig;
+    } @finally {
+        gUYTSpeedButtonPressed = previous;
+    }
+}
+%end
+%end // gUYTButtonReset
+
+%group gUYTButtonIncrease
+%hook YTMainAppControlsOverlayView
+- (void)didPressIncreasePlaybackRate {
+    BOOL previous = gUYTSpeedButtonPressed;
+    gUYTSpeedButtonPressed = YES;
+    @try {
+        if (!UYTHandleSpeedButton(self, 1)) %orig;
+    } @finally {
+        gUYTSpeedButtonPressed = previous;
+    }
+}
+%end
+%end // gUYTButtonIncrease
+
+%group gUYTButtonUpdate
+%hook YTMainAppControlsOverlayView
+- (void)updatePlaybackRate {
+    %orig;
+    UYTUpdateResetSpeedButtonTitle(self, UYTCurrentActiveRate(self));
+}
+%end
+%end // gUYTButtonUpdate
+
+// Keeps the centre badge in sync with changes from the native speed sheet,
+// YouSpeed or the buttons. Observer is target-action, removed in dealloc.
+%group gUYTButtonLabelSync
+%hook YTMainAppControlsOverlayView
+- (void)didMoveToWindow {
+    %orig;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center removeObserver:self name:kUYTSpeedDidChangeNotification object:nil];
+    if (self.window) {
+        [center addObserver:self selector:@selector(uyt_speedDidChange:) name:kUYTSpeedDidChangeNotification object:nil];
+        UYTUpdateResetSpeedButtonTitle(self, UYTCurrentActiveRate(self));
+    }
+}
+
+%new
+- (void)uyt_speedDidChange:(NSNotification *)notification {
+    float rate = [notification.userInfo[@"rate"] floatValue];
+    if (rate <= 0.0f) rate = UYTCurrentActiveRate(self);
+    UYTUpdateResetSpeedButtonTitle(self, rate);
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:kUYTSpeedDidChangeNotification object:nil];
+    %orig;
+}
+%end
+%end // gUYTButtonLabelSync
 
 // Explicit user speed picks via native speed controls (#956): update the saved
 // rate BEFORE %orig so HAMPlayerInternal -setRate: sees the new rate (including
@@ -1384,7 +1933,14 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
 %hook YTPlayerViewController
 - (void)varispeedSwitchController:(id)controller didSelectRate:(float)rate {
     UYTSavePlaybackRate(rate, YES);
-    %orig;
+    BOOL previous = gUYTSpeedApplying;
+    gUYTSpeedApplying = YES;
+    @try {
+        %orig;
+    } @finally {
+        gUYTSpeedApplying = previous;
+    }
+    UYTPostSpeedChanged(rate);
 }
 %end
 %end // gVarispeedPersistence
@@ -1393,7 +1949,14 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
 %hook YTPlayerOverlayManager
 - (void)varispeedSwitchController:(id)controller didSelectRate:(float)rate {
     UYTSavePlaybackRate(rate, YES);
-    %orig;
+    BOOL previous = gUYTSpeedApplying;
+    gUYTSpeedApplying = YES;
+    @try {
+        %orig;
+    } @finally {
+        gUYTSpeedApplying = previous;
+    }
+    UYTPostSpeedChanged(rate);
 }
 %end
 %end // gVarispeedOverlayPersistence
@@ -1401,8 +1964,17 @@ static BOOL UYTIsMainVideoPlayer(id playerVC) {
 %group gVarispeedOverlayModelPersistence
 %hook YTPlayerOverlayManager
 - (void)varispeedSwitchController:(id)controller didSelectRateModel:(id)model {
-    UYTSavePlaybackRate(UYTRateFromModel(model), YES);
-    %orig;
+    float rate = UYTRateFromModel(model);
+    // 0 from a model is invalid: never overwrite the saved rate with it.
+    if (rate > 0.0f) UYTSavePlaybackRate(rate, YES);
+    BOOL previous = gUYTSpeedApplying;
+    if (rate > 0.0f) gUYTSpeedApplying = YES;
+    @try {
+        %orig;
+    } @finally {
+        gUYTSpeedApplying = previous;
+    }
+    UYTPostSpeedChanged(rate);
 }
 %end
 %end // gVarispeedOverlayModelPersistence
@@ -1958,34 +2530,67 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
     UYTPatchInfo(@"[uYouPatches] arming gYouDownloadFixes (toggle=%d)", (int)IS_ENABLED(kReplaceYTDownloadWithuYou));
     %init(gYouDownloadFixes);
 
-    // Speed fixes: only register when hooked selectors exist on this YouTube
-    // build, or respondsToSelector: lies and the next caller SIGABRTs.
+    // Speed fixes: every group is armed on its own class/selector checks, so a
+    // missing selector on one YouTube build never disables the others.
     // Note: HAMPlayerInternal exposes _rate as an ivar (no -rate getter on
     // modern YouTube), so UYTHAMPlayerInternalRate reads it safely.
     Class overlayVCClass = %c(YTMainAppVideoPlayerOverlayViewController);
     Class hamPlayerClass = %c(HAMPlayerInternal);
-    BOOL speedFixesSafe =
-        overlayVCClass != nil &&
-        [overlayVCClass instancesRespondToSelector:@selector(setPlaybackRate:)] &&
-        [overlayVCClass instancesRespondToSelector:@selector(currentPlaybackRate)] &&
-        playerVCClass != nil &&
-        [playerVCClass instancesRespondToSelector:@selector(setPlaybackRate:)] &&
-        hamPlayerClass != nil &&
-        [hamPlayerClass instancesRespondToSelector:@selector(setRate:)];
-    if (speedFixesSafe) {
-        %init(gYouSpeedFixes);
-        // uYou adds its speed buttons when it starts, which is after this.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            Class overlayClass = %c(YTMainAppControlsOverlayView);
-            if ([overlayClass instancesRespondToSelector:@selector(didPressDecreasePlaybackRate)] &&
-                [overlayClass instancesRespondToSelector:@selector(didPressResetPlaybackRate)] &&
-                [overlayClass instancesRespondToSelector:@selector(didPressIncreasePlaybackRate)]) {
-                %init(gUYouSpeedButtons);
-            }
-        });
-    } else {
-        UYTPatchWarn(@"[uYouPatches] Skipping gYouSpeedFixes: playback-rate selectors missing on this YouTube build");
+    if (overlayVCClass && [overlayVCClass instancesRespondToSelector:@selector(setPlaybackRate:)]) {
+        %init(gYouSpeedOverlayVC);
     }
+    if (playerVCClass && [playerVCClass instancesRespondToSelector:@selector(setPlaybackRate:)]) {
+        %init(gYouSpeedPlayerVC);
+    }
+    if (hamPlayerClass && [hamPlayerClass instancesRespondToSelector:@selector(setRate:)]) {
+        %init(gYouSpeedHAM);
+    }
+
+    // Multi-speed 0.25x-5.0x: on by default (only explicit YSMS=NO disables it).
+    // The outermost MLHAMQueuePlayer -setRate: is installed later, from the
+    // main queue, so it sits above YouSpeed's hook.
+    if (UYTMultiSpeedEnabled()) {
+        Class varispeedClass = objc_getClass("YTVarispeedSwitchController");
+        if (varispeedClass && [varispeedClass instancesRespondToSelector:@selector(init)]) {
+            %init(gUYTVarispeedOptions);
+        }
+        Class varispeedImplClass = objc_getClass("YTVarispeedSwitchControllerImpl");
+        if (varispeedImplClass && [varispeedImplClass instancesRespondToSelector:@selector(init)]) {
+            %init(gUYTVarispeedOptionsImpl);
+        }
+        UYTInstallMaxRateOverrides();
+    }
+
+    // uYou adds its speed buttons when it starts, which is after this.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static BOOL queueRateInstalled = NO;
+        if (!queueRateInstalled && UYTMultiSpeedEnabled()) {
+            Class queuePlayerClass = objc_getClass("MLHAMQueuePlayer");
+            if (queuePlayerClass && [queuePlayerClass instancesRespondToSelector:@selector(setRate:)]) {
+                queueRateInstalled = YES;
+                %init(gUYTQueuePlayerRate);
+            }
+        }
+        Class overlayClass = %c(YTMainAppControlsOverlayView);
+        if (!overlayClass) return;
+        if ([overlayClass instancesRespondToSelector:@selector(didPressDecreasePlaybackRate)]) {
+            %init(gUYTButtonDecrease);
+        }
+        if ([overlayClass instancesRespondToSelector:@selector(didPressResetPlaybackRate)]) {
+            %init(gUYTButtonReset);
+        }
+        if ([overlayClass instancesRespondToSelector:@selector(didPressIncreasePlaybackRate)]) {
+            %init(gUYTButtonIncrease);
+        }
+        if ([overlayClass instancesRespondToSelector:@selector(updatePlaybackRate)]) {
+            %init(gUYTButtonUpdate);
+        }
+        if ([overlayClass instancesRespondToSelector:@selector(resetPlaybackRateButtonView)] &&
+            [overlayClass instancesRespondToSelector:@selector(didMoveToWindow)] &&
+            [overlayClass instancesRespondToSelector:@selector(dealloc)]) {
+            %init(gUYTButtonLabelSync);
+        }
+    });
 
     if (overlayManagerClass && [overlayManagerClass instancesRespondToSelector:@selector(varispeedSwitchController:didSelectRateModel:)]) {
         %init(gVarispeedOverlayModelPersistence);
